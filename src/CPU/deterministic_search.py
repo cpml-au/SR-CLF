@@ -68,6 +68,35 @@ def _map_seeds(fn, seeds):
         return [fn(z) for z in seeds]
     return list(_POOL.map(fn, seeds))
 
+
+# Optional process pool for the SLSQP stages (threads are serialised by the GIL).  None, the default, runs the serial
+# loop; a pool gives the same results, every seed's run being independent and deterministic.
+_PROC_POOL = None
+_PROC_WORKERS = 0
+
+
+def set_process_pool(pool, workers):
+    global _PROC_POOL, _PROC_WORKERS
+    _PROC_POOL = pool
+    _PROC_WORKERS = int(workers) if pool is not None else 0
+
+
+def _run_chunk(job):
+    """One worker's share: the named stage on a contiguous chunk of the seeds."""
+    name, prog, v0, seeds, args = job
+    return np.asarray(globals()[name](prog, v0, seeds, *args)).reshape(-1, _N)
+
+
+def _pooled(fn, prog, v0, seeds, *args):
+    """fn(prog, v0, seeds, *args) with the seeds split into contiguous chunks over the process pool, the results
+    concatenated in seed order (= the serial call)."""
+    seeds = np.asarray(seeds, float).reshape(-1, _N)
+    if _PROC_POOL is None or seeds.shape[0] < 2:
+        return fn(prog, v0, seeds, *args)
+    parts = [c for c in np.array_split(np.arange(seeds.shape[0]), min(_PROC_WORKERS, seeds.shape[0])) if c.size]
+    outs = _PROC_POOL.map(_run_chunk, [(fn.__name__, prog, v0, seeds[c], args) for c in parts])
+    return np.concatenate([np.asarray(o).reshape(-1, _N) for o in outs], axis=0)
+
 OBJ_PD = 0
 OBJ_RADIAL = 1
 OBJ_RATE = 2
@@ -593,7 +622,7 @@ def _slsqp_rate(prog, v0, seeds, bounds, r0_sq, rho, gamma1, maxiter):
 # ---------------------------------------------------------------------------------------------
 def deterministic_search(expression, constants, bounds=None, rho=None, gamma1=None, pd_eps=None,
          pd_rate_tol=None, top_k=None, maxiter=None, sobol_seeds=None, origin_tol=0.0,
-         lattice=None, gate_on_pd=None):
+         lattice=None, gate_on_pd=None, collect=None):
     """The margins (c_v*, kappa*) of one candidate and their diagnostics, as a dict."""
     rho = config.RHO if rho is None else float(rho)
     gamma1 = config.GAMMA1 if gamma1 is None else float(gamma1)
@@ -640,11 +669,13 @@ def deterministic_search(expression, constants, bounds=None, rho=None, gamma1=No
 
     # --- PD: W/|x|^2 (SLSQP + NM) and the radial ratio (NM) ---------------------------------
     t0 = time.perf_counter()
-    cand_s_pd = (_slsqp_pd(prog, v0, seeds, bounds, r0_sq, maxiter)
+    cand_s_pd = (_pooled(_slsqp_pd, prog, v0, seeds, bounds, r0_sq, maxiter)
                  if seeds.shape[0] else np.empty((0, _N)))
     best, best_x = float(lmin), (seeds[0] if seeds.shape[0] else None)
     cand_n, _ = nelder_mead_many(OBJ_PD, seeds, *prog, v0, rho, gamma1, lo, hi, r0_sq, 400,
                                  1e-10, 1e-16)
+    if collect is not None:
+        collect += [("pd_slsqp", np.asarray(cand_s_pd, float)), ("pd_nm", np.asarray(cand_n, float))]
     for k in range(seeds.shape[0]):
         for z in (cand_s_pd[k], cand_n[k]):
             z = np.clip(np.asarray(z, float), lo, hi)
@@ -665,6 +696,8 @@ def deterministic_search(expression, constants, bounds=None, rho=None, gamma1=No
     if rseeds.shape[0]:
         cand_r, _ = nelder_mead_many(OBJ_RADIAL, rseeds, *prog, v0, rho, gamma1, lo, hi, r0_sq,
                                      400, 1e-10, 1e-16)
+        if collect is not None:
+            collect.append(("radial_nm", np.asarray(cand_r, float)))
         for z in cand_r:
             z = np.clip(np.asarray(z, float), lo, hi)
             if np.all(np.isfinite(z)) and float(z @ z) > r0_sq:
@@ -681,7 +714,7 @@ def deterministic_search(expression, constants, bounds=None, rho=None, gamma1=No
     if not rate_on:
         sd, mseeds = sd[:0], mseeds[:0]
     t0 = time.perf_counter()
-    mpts_raw = (_slsqp_ascent(prog, v0, mseeds, bounds, r0_sq, maxiter)
+    mpts_raw = (_pooled(_slsqp_ascent, prog, v0, mseeds, bounds, r0_sq, maxiter)
                 if mseeds.shape[0] else np.empty((0, _N)))
     accepted = []
     n_raw_accepted = 0
@@ -705,7 +738,9 @@ def deterministic_search(expression, constants, bounds=None, rho=None, gamma1=No
         if on_manifold and c[0] - v0 > 0:
             accepted.append(z)
     mpts = np.asarray(accepted).reshape(-1, _N)
-    cand_s_rate = (_slsqp_rate(prog, v0, sd, bounds, r0_sq, rho, gamma1, maxiter)
+    if collect is not None:
+        collect += [("ascent_raw", np.asarray(mpts_raw, float)), ("ascent_accepted", np.asarray(mpts, float))]
+    cand_s_rate = (_pooled(_slsqp_rate, prog, v0, sd, bounds, r0_sq, rho, gamma1, maxiter)
                    if sd.shape[0] else np.empty((0, _N)))
     t["slsqp_s"] = time.perf_counter() - t0
     origin_ratio, n_origin = float("nan"), 0
@@ -715,12 +750,16 @@ def deterministic_search(expression, constants, bounds=None, rho=None, gamma1=No
         if opts.shape[0]:
             mpts = np.vstack([mpts, opts]) if mpts.shape[0] else opts
             n_origin = int(opts.shape[0])
+            if collect is not None:
+                collect.append(("origin_ray", np.asarray(opts, float)))
         t["origin_s"] = time.perf_counter() - t0
 
     # --- rate: (a - rho||b|| + gamma1)/W over every considered point -------------------------
     t0 = time.perf_counter()
     cand_n, _ = nelder_mead_many(OBJ_RATE, sd, *prog, v0, rho, gamma1, lo, hi, r0_sq, 400,
                                  1e-10, 1e-16)
+    if collect is not None:
+        collect += [("rate_slsqp", np.asarray(cand_s_rate, float)), ("rate_nm", np.asarray(cand_n, float))]
     t["manifold_s"] = time.perf_counter() - t0
     t0 = time.perf_counter()
     best, best_x = float(lmax), (sd[0] if sd.shape[0] else None)
@@ -775,6 +814,10 @@ def deterministic_search(expression, constants, bounds=None, rho=None, gamma1=No
         out["worst_W"] = float(c[0] - v0)
     if _XQX:
         out["kappa_norm"] = "xqx"
+    if collect is not None:
+        worst = [p for p in (pd_point, rbest_x, best_x) if p is not None]
+        if worst:
+            collect.append(("worst", np.asarray(worst, float).reshape(-1, _N)))
     if non_pd_fraction is not None:
         out["non_pd_fraction"] = non_pd_fraction
     out.update({k: float(v) for k, v in t.items()})

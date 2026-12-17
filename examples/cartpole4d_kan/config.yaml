@@ -1,0 +1,80 @@
+# Cart-pole (4 states, 1 input): a KAN trained as a control Lyapunov function.
+#
+# The settings of the KAN training (src/KAN/exact_train.py) and of the check that prices every KAN
+# (src/KAN/deterministic_search.py).  src/KAN/settings.py writes each key into the environment variable named
+# in brackets; a variable already set in the environment wins.  `null` leaves the default of the code.
+# The values below are those of the reported run of this example.
+
+system:
+  name: cartpole4d                    # systems/cartpole4d.py                                   [SYMCLF_CPU_SYSTEM]
+  box: [0.25, 0.25, 0.0494, 0.1155]      # half-widths of the box, one per state                         [SYMCLF_BOX]
+
+grid:
+  points_per_axis: 21                 # base grid of the box (origin excluded)            [SYMCLF_CPU_GRID_POINTS]
+
+verification:                         # the check
+  u_max: 1000                         # input bound rho in the decay rate (a - rho |b|_1) / V    [SYMCLF_CHECK_RHO]
+  b_norm: l1                          # |b| summed over the inputs                           [SYMCLF_CPU_B_NORM]
+  pd_eps: 1.0e-4                      # positive definite iff c_v* > pd_eps                  [SYMCLF_CHECK_PD_EPS]
+  kappa_min: 0.0                      # numerically verified iff also kappa* > kappa_min     [SYMCLF_CHECK_KAPPA_MIN]
+  b_rel_tol: 1.0e-6                   # a point lies on b = 0 when rho |b| <= b_rel_tol |a|   [SYMCLF_CHECK_B_REL_TOL]
+  project_ascent: true                # ascent on b = 0 with projection          [SYMCLF_CHECK_PROJECT_ASCENT]
+  origin_seeds: true                  # worst directions of the linearisation    [SYMCLF_CHECK_ORIGIN_SEEDS]
+  kappa_norm: w                       # kappa* = -max (a - rho |b|) / V on V > 0          [SYMCLF_CHECK_KAPPA_NORM]
+  lattice:                            # scan points of the check                           [SYMCLF_CPU_LATTICE_*]
+    mesh: 21
+    lines: 9
+    samples: 801
+    random_lines: null
+    random_points: null
+    seed: null
+
+fitness:                              # the rule: weighted shortfalls from the targets (0 = every target met)
+  region_weight: 500                  #                                                  [SYMCLF_FIT_ROA_WEIGHT]
+  region_target: 0.004                #                                                [SYMCLF_FIT_ROA_C_TARGET]
+  hinge:
+    cv_weight: 10                     #                                                    [SYMCLF_CHECK_PEN_CV]
+    cv_target: 0.05                   #                                             [SYMCLF_CHECK_PEN_CV_TARGET]
+    kappa_weight: 100                 #                                                 [SYMCLF_CHECK_PEN_KAPPA]
+    kappa_target: 1.0                 #                                          [SYMCLF_CHECK_PEN_KAPPA_TARGET]
+    volume_weight: 20                 #                                                   [SYMCLF_CHECK_PEN_VOL]
+    volume_target: 0.02               #                                            [SYMCLF_CHECK_PEN_VOL_TARGET]
+  non_pd_kappa_cap: 1.0e6             # not positive definite: kappa* charged as -cap  [SYMCLF_CHECK_GATE_KAPPA_CAP]
+  non_pd_weight: 0                    #                                                [SYMCLF_FIT_NON_PD_WEIGHT]
+
+kan:                                  # src/KAN/kan_model.py
+  width_hidden: 8                     # width [n, 8, 1]                                  [SYMCLF_KAN_WIDTH_HIDDEN]
+  grid: 6                             # B-spline intervals per edge                              [SYMCLF_KAN_GRID]
+  k: 3                                # cubic splines                                               [SYMCLF_KAN_K]
+  v_form: nolinear                    # V = KAN(x) - KAN(0) - grad KAN(0).x                       [SYMCLF_KAN_V_FORM]
+  seed: 1                             # the tiny random start of the hidden units x'x does not use  [SYMCLF_KAN_SEED]
+  max_hours: 47.5                     # the run stops cleanly after this time                 [SYMCLF_KAN_MAX_HOURS]
+  slsqp_workers: 31                   # processes for the check's local searches          [SYMCLF_KAN_SLSQP_WORKERS]
+  cma:                                # the parameter map (src/KAN/parameters.py::build_map)
+    dormant_reach: 0.1                # natural size of the hidden units x'x does not use  [SYMCLF_KAN_CMA_DORMANT_REACH]
+    residual: 0.1                     # natural size of the non-polynomial spline directions  [SYMCLF_KAN_CMA_RESIDUAL]
+  exact:                              # the training (src/KAN/exact_train.py)
+    start: null                       # a saved KAN (.npz) to start from; null = x'x               [SYMCLF_KAN_X_START]
+    scale_other: 0.03                 # natural size of the coordinates other than the slopes  [SYMCLF_KAN_X_SCALE_OTHER]
+    grid2: 1.0                        # layer-2 grids fixed on +-grid2                             [SYMCLF_KAN_X_GRID2]
+    max_steps: 100000                 #                                                       [SYMCLF_KAN_X_MAX_STEPS]
+    history: 30                       # L-BFGS pairs kept                                       [SYMCLF_KAN_X_HISTORY]
+    step0: 0.05                       # first step: the largest coordinate move                    [SYMCLF_KAN_X_STEP0]
+    step_max: 1.0                     # largest coordinate move of one step                     [SYMCLF_KAN_X_STEP_MAX]
+    max_line_search: 8                # checks per line search at most                            [SYMCLF_KAN_X_MAX_LS]
+    c1: 1.0e-4                        # sufficient decrease (weak Wolfe)                              [SYMCLF_KAN_X_C1]
+    c2: 0.5                           # curvature (weak Wolfe)                                        [SYMCLF_KAN_X_C2]
+    eps: 0.05                         # worst points within eps of the worst one count as active       [SYMCLF_KAN_X_EPS]
+    lbfgs: true                       # false: bundle steps only                                    [SYMCLF_KAN_X_LBFGS]
+    scale_move: true                  # V -> sV for a verified KAN, kept if the check confirms [SYMCLF_KAN_X_SCALE_MOVE]
+    bundle: 80                        # slopes kept in the bundle                                  [SYMCLF_KAN_X_BUNDLE]
+    bundle_checks: 120                # checks of one bundle phase at most                  [SYMCLF_KAN_X_BUNDLE_CHECKS]
+    bundle_gamma: 100                 # locality floor gamma |step|^2 of a slope             [SYMCLF_KAN_X_BUNDLE_GAMMA]
+    bundle_m: 0.1                     # a bundle step is kept if the loss falls by this share of the prediction
+                                      #                                                          [SYMCLF_KAN_X_BUNDLE_M]
+    bundle_tol: 1.0e-7                # predicted decrease / loss below which the run stops    [SYMCLF_KAN_X_BUNDLE_TOL]
+    vol_tau: 0.05                     # softness of the count whose derivative the volume term uses [SYMCLF_KAN_X_VOL_TAU]
+    screen: true                      # line search: skip a check when a lower bound already rules the trial out
+                                      #                                                            [SYMCLF_KAN_X_SCREEN]
+    hjb_weight: 500                   # cost term once verified: weight x clip(1 - target / H, 0, 1), H = mean
+    hjb_target: 2                     # |HJB residual| / |x|^2 of the best multiple of V [SYMCLF_KAN_X_HJB_WEIGHT, _TARGET]

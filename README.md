@@ -112,10 +112,69 @@ changed afterwards:
 
 The tag `exact-copy` marks the state that was checked this way.
 
+## KAN route: a trained network, then one formula
+
+The same check and the same rule can price a Kolmogorov-Arnold network (KAN) instead of a tree. `src/KAN`
+trains a KAN as a control Lyapunov function and then distills it into one closed-form formula, which the GP
+pipeline's own check verifies. Two examples: `examples/cartpole4d_kan` (4 states, 1 input) and
+`examples/ductedfan6d_kan` (6 states, 2 inputs).
+
+| Path | What it is |
+|---|---|
+| `examples/<name>_kan/config.yaml` | every setting of the training; the values of the reported run of the example. |
+| `examples/<name>_kan/slurm/job_<name>_kan.slurm`, `job_<name>_distill.slurm` | the job scripts: cluster settings only; the steps are in `tools/kan.sh`. |
+| `src/KAN/exact_train.py` | the training: `python -m src.KAN.exact_train examples/<name>_kan`. |
+| `src/KAN/kan_model.py`, `evalkan.py`, `encode.py` | the KAN: its state, and V, grad V, a, b at many points (numba) for the check. |
+| `src/KAN/jax_kan.py` | the same KAN in JAX, for the derivative of the loss with respect to the KAN's parameters. |
+| `src/KAN/deterministic_search.py`, `lattice.py`, `bind.py`, `rule.py` | the check and the rule for a KAN: the published `src/CPU` check run with the KAN's evaluator (`bind.py`), no copy. |
+| `src/KAN/parameters.py` | the search coordinates z and the KAN's parameters, theta = theta0 + T z. |
+| `src/KAN/distill.py`, `tree.py` | the distillation into one formula and the formula trees it writes. |
+| `src/KAN/config.py`, `settings.py`, `util.py` | settings (config.yaml -> environment variables) and small helpers. |
+| `tools/kan_compare.py`, `examples/<name>_kan/slurm/job_<name>_compare.slurm` | plots of trained KANs against LQR: region of attraction, closed-loop cost, V, Vdot, the KAN graph. |
+
+### What a training run does
+
+1. It starts from V = x1^2 + ... + xn^2, written as a KAN of width [n, 8, 1] (cubic B-spline edges), with
+   V(x) = KAN(x) - KAN(0) - grad KAN(0).x, so V(0) = 0 and grad V(0) = 0.
+2. One step:
+   - the check prices the KAN and returns c_v*, kappa*, the grid numbers and the worst points it found;
+   - the loss is the rule on these numbers, plus, once the KAN is verified, a cost term: weight x
+     clip(1 - target / H, 0, 1), H = mean |HJB residual| / |x|^2 of the best multiple of V;
+   - its derivative is taken at the check's worst points only (envelope theorem). Where a component b_k of
+     grad V . G is 0 at the worst point, a Lagrange multiplier of the surface b_k = 0 gives the slope;
+   - L-BFGS proposes a step and a weak Wolfe line search accepts it; every trial is priced by the full check
+     (a lower bound can rule a trial out without a check). When the line search fails, a proximal bundle step
+     combines the slopes found nearby. A verified KAN short of the c_v* target may be rescaled, V -> sV.
+3. The run stops at loss 0 (every target of the rule met), when no descent is left, or at `kan.max_hours`.
+
+Records in `runs/<job>/`: `<job>_steps.jsonl` (one line per step: loss, check numbers, worst points),
+`<job>_numerically_verified.csv`, `<job>_champion.npz` (the best KAN), `states/step_<k>.npz`, `<job>_summary.json`.
+
+### Distillation
+
+    sbatch --export=ALL,KAN_STATE=<job>/<job>_champion.npz,N_SAMPLES=<N> job_<name>_distill.slurm
+
+samples V of the KAN at N points of the box, fits one formula to (x, V) with PyOperon (only the functions the
+GP can write: +, -, x, sin, exp, aq(p, q) = p / sqrt(1 + q^2)), writes it as F(x) - F(0) - grad F(0).x and runs
+the GP pipeline's check (`src/CPU/rule.py`) on the most accurate formula of each fit. The result,
+`runs/<job>/distill/distill_n<N>_s<seed>.json`, holds every formula of PyOperon's front with its accuracy on
+200,000 fresh points; the one marked "most accurate" also holds `expression` and `constants` in the GP's
+syntax and its check numbers.
+
+### Running
+
+    cd examples/<name>_kan/slurm && mkdir -p ../runs && sbatch -p <partition> job_<name>_kan.slurm
+
+One node, 32 cores, CPU only. Training is reproducible: the same code, settings, CPU type and number of cores
+give the same steps digit for digit. A different CPU type or core count gives the same quality by a different
+path (the numbers agree to about 11 digits at the first step).
+
 ## Requirements
 
 - Python packages: `environment.yml` or `requirements.txt`. The run also imports `jax` and, through flex,
   `scikit-learn`.
+- The KAN distillation also needs PyOperon (`pyoperon` 0.6.1). If the packed environment does not provide it,
+  `PYOPERON_VENV` names a virtual environment that does (`tools/kan.sh`).
 - flex at commit `4f5746e` with the patch in `docs/flex_patch/`, and the deap fork flex uses
   (`github.com/cpml-au/deap`).
 - Slurm with `srun`. The job script expects the packed Python environment at `$HOME/flex.tar.gz`
